@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+target/
+*.class
+*.jar
+node_modules/
+.DS_Store
