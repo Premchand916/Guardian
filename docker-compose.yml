@@ -45,6 +45,7 @@ services:
     environment:
       - JWT_SECRET=${JWT_SECRET:-dev-secret-change-in-prod-256bits}
       - ORCHESTRATOR_URL=http://orchestrator:8000
+      - SPRING_PROFILES_ACTIVE=dev
     depends_on:
       postgres:
         condition: service_healthy

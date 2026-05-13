@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: gateway
+  security:
+    filter:
+      order: -100
+
+jwt:
+  secret: ${JWT_SECRET:default-dev-secret-must-be-32-chars-min-abc}
+  expiry-ms: 86400000
+
+rate-limit:
+  requests-per-minute: 20
+  burst-capacity: 5
+
+server:
+  port: 8080

@@ -1,0 +1,4 @@
+logging:
+  level:
+    dev.guardian.gateway: DEBUG
+    org.springframework.security: DEBUG
