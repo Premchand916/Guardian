@@ -130,3 +130,23 @@ async def resume(task_id: str, req: ResumeRequest):
             "status": "resume_not_yet_implemented",
         },
     )
+def initial_state(task_id: str, description: str, tenant_id: str) -> GuardianState:
+    return GuardianState(
+        task_id=task_id,
+        task_description=description,
+        tenant_id=tenant_id,
+        risk_level="",
+        triage_result={},
+        research_context=[],
+        planned_actions=[],
+        action_results=[],
+        policy_decisions=[],
+        blocked_actions=[],
+        pending_approvals=[],
+        action_history=[],       # added in v1.1
+        awaiting_human=False,
+        human_decision=None,
+        approval_token="",
+        final_response="",
+        error=None,
+    )

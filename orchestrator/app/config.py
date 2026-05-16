@@ -1,17 +1,21 @@
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field
+from typing import Literal
+import uuid
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
-
-    postgres_url: str = Field(default="", validation_alias="POSTGRES_URL")
-    redis_url: str = Field(default="", validation_alias="REDIS_URL")
-    qdrant_url: str = Field(default="", validation_alias="QDRANT_URL")
+class OrchestrationRequest(BaseModel):
+    task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    description: str
+    tenant_id: str = "default"
+    priority: Literal["low", "normal", "high"] = "normal"
 
 
-settings = Settings()
+class OrchestrationResponse(BaseModel):
+    task_id: str
+    status: str
+    state: dict  # full GuardianState returned for now; scope down later
+
+
+class ResumeRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    comment: str = ""
