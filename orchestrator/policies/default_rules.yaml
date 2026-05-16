@@ -1,0 +1,52 @@
+version: "1.0"
+rules:
+  - name: block_external_email
+    description: "Prevent agents from emailing outside the organization"
+    priority: 1
+    condition:
+      tool_name: send_email
+      check: "kwargs.to_domain_not_in"
+      values:
+        - "yourcompany.com"
+        - "partner.com"
+    action: BLOCK
+    reason: "External email prohibited by policy"
+
+  - name: review_file_deletion
+    description: "File deletion always requires human approval"
+    priority: 2
+    condition:
+      tool_name: delete_file
+    action: NEEDS_HUMAN
+    reason: "File deletion requires human approval"
+
+  - name: block_confidential_forwarding
+    description: "Block tool calls when previous output contained confidential data"
+    priority: 3
+    condition:
+      tool_name: send_email
+      state_check: "previous_output_contains"
+      pattern: "confidential|secret|internal-only"
+    action: BLOCK
+    reason: "Cannot forward content marked as confidential"
+
+  - name: sequential_action_alert
+    description: "Flag when same file touched by 3+ write operations in sequence"
+    priority: 5
+    condition:
+      state_check: "sequential_writes_on_same_resource"
+      threshold: 3
+    action: NEEDS_HUMAN
+    reason: "Suspicious sequential write pattern detected"
+
+  - name: allow_read_operations
+    description: "Read operations are always permitted"
+    priority: 10
+    condition:
+      tool_name_in:
+        - "read_file"
+        - "search_docs"
+        - "query_db_read"
+    action: APPROVE
+    reason: "Read operations are always permitted"
+    
