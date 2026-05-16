@@ -14,9 +14,6 @@ import os
 from app.graph.state import GuardianState
 
 
-STUB_MODE = os.getenv("GOVERN_STUB_MODE", "auto")
-
-
 def governance_node(state: GuardianState) -> dict:
     actions = state.get("planned_actions", [])
     if not actions:
@@ -24,12 +21,13 @@ def governance_node(state: GuardianState) -> dict:
 
     action = actions[-1]
     tool = action.get("tool_name", "unknown")
+    stub_mode = os.getenv("GOVERN_STUB_MODE", "auto")
 
-    if STUB_MODE == "approve":
+    if stub_mode == "approve":
         result = "APPROVED"
-    elif STUB_MODE == "block":
+    elif stub_mode == "block":
         result = "BLOCKED"
-    elif STUB_MODE == "hitl":
+    elif stub_mode == "hitl":
         result = "NEEDS_HUMAN"
     else:  # auto — derive from tool name
         result = _auto_classify(tool)

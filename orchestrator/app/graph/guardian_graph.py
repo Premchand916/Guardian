@@ -106,3 +106,6 @@ def build_guardian_graph(checkpointer=None) -> object:
 
     cp = checkpointer or MemorySaver()
     return graph.compile(checkpointer=cp)
+
+
+guardian_graph = build_guardian_graph()

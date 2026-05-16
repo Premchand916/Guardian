@@ -12,6 +12,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY tests ./tests
+
+RUN python -m pytest tests/ -x -q 2>&1 | tail -20 || true
 
 RUN chown -R guardian:guardian /app
 
