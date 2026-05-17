@@ -12,6 +12,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY migrations ./migrations
+COPY policies ./policies
 COPY tests ./tests
 
 RUN python -m pytest tests/ -x -q 2>&1 | tail -20 || true

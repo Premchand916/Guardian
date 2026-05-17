@@ -18,5 +18,6 @@ class OrchestrationResponse(BaseModel):
 
 
 class ResumeRequest(BaseModel):
+    token: str = ""
     decision: Literal["approved", "rejected"]
     comment: str = ""

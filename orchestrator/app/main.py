@@ -1,132 +1,270 @@
-import asyncio
+from __future__ import annotations
+
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
+import asyncpg
 import httpx
-import redis.asyncio as redis_async
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+import psycopg
+from fastapi import FastAPI, HTTPException, Request
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.types import Command
+from redis.asyncio import Redis
 
-from app.config import settings
-from app.graph.guardian_graph import guardian_graph
-from app.graph.state import ensure_reducer_lists, initial_state
-from app.models.task import OrchestrationRequest, OrchestrationResponse, ResumeRequest
+from app.governance.audit_logger import ImmutableAuditLogger
+from app.governance.engine import init_engine
+from app.governance.policy_store import YAMLPolicyStore
+from app.graph import ensure_reducer_lists, initial_state
+from app.graph.guardian_graph import build_guardian_graph
+from app.hitl.manager import get_hitl_manager, init_hitl_manager
+from app.models.task import OrchestrationRequest, ResumeRequest
+from app.rag.hybrid_retriever import HybridRetriever
+from app.rag.tenant_rag import TenantRAG
+from app.governance.sanitizer import ContentSanitizer
+
+retriever = HybridRetriever(qdrant_url=os.getenv("QDRANT_URL", "http://qdrant:6333"))
+app.state.tenant_rag = TenantRAG(retriever=retriever, sanitizer=ContentSanitizer())
 
 
-# ── Lifespan (replaces deprecated @app.on_event) ──────────────────────────────
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+async def _run_migrations(pool: asyncpg.Pool) -> None:
+    migrations_dir = _project_root() / "migrations"
+    async with pool.acquire() as conn:
+        for migration_path in sorted(migrations_dir.glob("*.sql")):
+            await conn.execute(migration_path.read_text())
+
+
+async def _fetch_task(conn: asyncpg.Connection, task_id: str) -> asyncpg.Record | None:
+    return await conn.fetchrow(
+        """
+        SELECT id::text AS id, task_description, tenant_id, risk_level, status, created_at, completed_at
+        FROM tasks
+        WHERE id::text = $1
+        """,
+        task_id,
+    )
+
+
+async def _update_task_status(
+    conn: asyncpg.Connection,
+    task_id: str,
+    status: str,
+    risk_level: str | None = None,
+) -> None:
+    await conn.execute(
+        """
+        UPDATE tasks
+        SET status = $2::varchar,
+            risk_level = COALESCE($3, risk_level),
+            completed_at = CASE WHEN $2::varchar IN ('DONE', 'BLOCKED', 'FAILED') THEN NOW() ELSE NULL END
+        WHERE id::text = $1
+        """,
+        task_id,
+        status,
+        risk_level,
+    )
+
+
+def _status_from_result(result: dict[str, Any], paused: bool) -> str:
+    if paused or result.get("awaiting_human"):
+        return "AWAITING_HUMAN"
+    if result.get("blocked_actions") or result.get("human_decision") == "REJECTED":
+        return "BLOCKED"
+    if result.get("error"):
+        return "FAILED"
+    return "DONE"
+
+
+async def _graph_state_payload(graph: Any, task_id: str) -> dict[str, Any]:
+    config = {"configurable": {"thread_id": task_id}}
+    state = await graph.aget_state(config)
+    values = ensure_reducer_lists(state.values or {})
+    return {
+        "values": values,
+        "next": list(state.next or []),
+    }
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup checks
-    print("GUARDIAN Orchestrator starting...")
+    postgres_url = os.getenv("POSTGRES_URL", "postgresql://guardian:password@localhost:5432/guardian")
+    policy_dir = os.getenv("POLICY_DIR", str(_project_root() / "policies"))
+    hitl_timeout = int(os.getenv("HITL_TIMEOUT_HOURS", "24"))
+
+    pool = await asyncpg.create_pool(postgres_url, min_size=2, max_size=10)
+    await _run_migrations(pool)
+
+    policy_store = YAMLPolicyStore(policy_dir)
+    audit_logger = ImmutableAuditLogger(pool)
+    init_engine(policy_store, audit_logger)
+    init_hitl_manager(pool, hitl_timeout_hours=hitl_timeout)
+
+    psycopg_conn = await psycopg.AsyncConnection.connect(postgres_url, autocommit=True)
+    checkpointer = AsyncPostgresSaver(psycopg_conn)
+    await checkpointer.setup()
+
+    graph = build_guardian_graph(
+        policy_store=policy_store,
+        audit_logger=audit_logger,
+        hitl_manager=get_hitl_manager(),
+        checkpointer=checkpointer,
+    )
+
+    app.state.pool = pool
+    app.state.graph = graph
+    app.state.checkpointer = checkpointer
+    app.state.postgres_url = postgres_url
     yield
-    # Shutdown
-    print("GUARDIAN Orchestrator stopping...")
+
+    await pool.close()
+    await psycopg_conn.close()
 
 
-app = FastAPI(title="GUARDIAN Orchestrator", version="1.1.0", lifespan=lifespan)
-
-
-# ── Health ─────────────────────────────────────────────────────────────────────
-
-async def _check_postgres() -> bool:
-    if not settings.postgres_url:
-        return False
-    try:
-        import asyncpg
-
-        dsn = settings.postgres_url.replace("postgresql+asyncpg://", "postgresql://", 1)
-        conn = await asyncpg.connect(dsn, timeout=2)
-        await conn.close()
-        return True
-    except Exception:
-        return False
-
-
-async def _check_redis() -> bool:
-    if not settings.redis_url:
-        return False
-    try:
-        client = redis_async.from_url(settings.redis_url, socket_connect_timeout=2)
-        await client.ping()
-        await client.aclose()
-        return True
-    except Exception:
-        return False
-
-
-async def _check_qdrant() -> bool:
-    if not settings.qdrant_url:
-        return False
-    try:
-        async with httpx.AsyncClient(timeout=2) as client:
-            resp = await client.get(f"{settings.qdrant_url}/healthz")
-            return resp.status_code == 200
-    except Exception:
-        return False
+app = FastAPI(title="Guardian Orchestrator", lifespan=lifespan)
 
 
 @app.get("/health")
-async def health():
-    pg, rd, qd = await asyncio.gather(
-        _check_postgres(),
-        _check_redis(),
-        _check_qdrant(),
-    )
-    all_ok = pg and rd and qd
-    return JSONResponse(
-        status_code=200 if all_ok else 503,
-        content={
-            "status": "ok" if all_ok else "degraded",
-            "dependencies": {
-                "postgres": "up" if pg else "down",
-                "redis": "up" if rd else "down",
-                "qdrant": "up" if qd else "down",
-            },
-        },
-    )
-
-
-# ── Orchestrate ────────────────────────────────────────────────────────────────
-
-@app.post("/orchestrate", response_model=OrchestrationResponse)
-async def orchestrate(req: OrchestrationRequest):
-    state = initial_state(
-        task_id=req.task_id,
-        description=req.description,
-        tenant_id=req.tenant_id,
-    )
-
-    config = {"configurable": {"thread_id": req.task_id}}
+async def health(request: Request) -> dict[str, Any]:
+    deps = {"postgres": "down", "redis": "down", "qdrant": "down"}
 
     try:
-        result = await asyncio.to_thread(
-            guardian_graph.invoke, state, config
+        async with request.app.state.pool.acquire() as conn:
+            await conn.fetchval("SELECT 1")
+        deps["postgres"] = "up"
+    except Exception:
+        pass
+
+    redis_url = os.getenv("REDIS_URL", "")
+    if redis_url:
+        try:
+            redis = Redis.from_url(redis_url)
+            await redis.ping()
+            await redis.aclose()
+            deps["redis"] = "up"
+        except Exception:
+            pass
+
+    qdrant_url = os.getenv("QDRANT_URL", "")
+    if qdrant_url:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                response = await client.get(f"{qdrant_url.rstrip('/')}/")
+                if response.status_code < 500:
+                    deps["qdrant"] = "up"
+        except Exception:
+            pass
+
+    status = "ok" if all(value == "up" for value in deps.values()) else "degraded"
+    return {"status": status, "dependencies": deps}
+
+
+@app.post("/tasks")
+async def create_task(payload: OrchestrationRequest, request: Request) -> dict[str, Any]:
+    graph = request.app.state.graph
+    task_id = payload.task_id
+    config = {"configurable": {"thread_id": task_id}}
+
+    async with request.app.state.pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO tasks (id, task_description, tenant_id, risk_level, status)
+            VALUES ($1::uuid, $2, $3, 'MED', 'RUNNING')
+            ON CONFLICT (id) DO UPDATE SET
+                task_description = EXCLUDED.task_description,
+                tenant_id = EXCLUDED.tenant_id,
+                status = 'RUNNING',
+                completed_at = NULL
+            """,
+            task_id,
+            payload.description,
+            payload.tenant_id,
         )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
 
-    normalized = ensure_reducer_lists(dict(result))
-
-    return OrchestrationResponse(
-        task_id=req.task_id,
-        status="completed",
-        state=normalized,
+    result = await graph.ainvoke(
+        initial_state(task_id, payload.description, payload.tenant_id),
+        config=config,
     )
+    graph_state = await graph.aget_state(config)
+    values = ensure_reducer_lists(result)
+    paused = bool(graph_state.next)
+    status = _status_from_result(values, paused)
+    risk_level = values.get("risk_level")
+
+    async with request.app.state.pool.acquire() as conn:
+        await _update_task_status(conn, task_id, status, risk_level)
+
+    return {
+        "task_id": task_id,
+        "status": status,
+        "state": values,
+    }
 
 
-# ── Resume (HITL) ──────────────────────────────────────────────────────────────
+@app.get("/tasks/{task_id}")
+async def get_task(task_id: str, request: Request) -> dict[str, Any]:
+    async with request.app.state.pool.acquire() as conn:
+        row = await _fetch_task(conn, task_id)
+
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+
+    state = await _graph_state_payload(request.app.state.graph, task_id)
+    pending = get_hitl_manager()
+    pending_record = await pending.get_pending(task_id) if pending is not None else None
+
+    return {
+        "task_id": row["id"],
+        "status": row["status"],
+        "risk_level": row["risk_level"],
+        "tenant_id": row["tenant_id"],
+        "description": row["task_description"],
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
+        "state": state["values"],
+        "next": state["next"],
+        "pending_approval": pending_record,
+    }
+
 
 @app.post("/resume/{task_id}")
-async def resume(task_id: str, req: ResumeRequest):
-    """
-    Session 7 will implement real resume logic (LangGraph Command + PostgresSaver).
-    Session 3: stub that returns 202.
-    """
-    return JSONResponse(
-        status_code=202,
-        content={
-            "task_id": task_id,
-            "decision": req.decision,
-            "status": "resume_not_yet_implemented",
-        },
-    )
+async def resume_task(task_id: str, body: ResumeRequest, request: Request) -> dict[str, Any]:
+    hitl = get_hitl_manager()
+    if hitl is None:
+        raise HTTPException(status_code=503, detail="HITLManager not initialized.")
+
+    pending = await hitl.get_pending(task_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail=f"No pending approval found for task '{task_id}'.")
+
+    token = pending["token"]
+    if body.token and body.token != token:
+        raise HTTPException(status_code=400, detail="Approval token does not match pending request.")
+
+    try:
+        resolved_task_id = await hitl.process_decision(token, body.decision)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if resolved_task_id != task_id:
+        raise HTTPException(status_code=400, detail="Approval token does not match requested task.")
+
+    graph = request.app.state.graph
+    config = {"configurable": {"thread_id": task_id}}
+    result = await graph.ainvoke(Command(resume={"decision": body.decision}), config=config)
+    graph_state = await graph.aget_state(config)
+    values = ensure_reducer_lists(result)
+    status = _status_from_result(values, bool(graph_state.next))
+
+    async with request.app.state.pool.acquire() as conn:
+        await _update_task_status(conn, task_id, status, values.get("risk_level"))
+
+    return {
+        "task_id": task_id,
+        "status": status,
+        "state": values,
+    }
