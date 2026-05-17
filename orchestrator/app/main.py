@@ -13,19 +13,23 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from redis.asyncio import Redis
 
+from app.dependencies import init_dependencies
 from app.governance.audit_logger import ImmutableAuditLogger
-from app.governance.engine import init_engine
+from app.governance.engine import get_engine, init_engine
 from app.governance.policy_store import YAMLPolicyStore
+from app.governance.sanitizer import ContentSanitizer
 from app.graph import ensure_reducer_lists, initial_state
 from app.graph.guardian_graph import build_guardian_graph
 from app.hitl.manager import get_hitl_manager, init_hitl_manager
 from app.models.task import OrchestrationRequest, ResumeRequest
 from app.rag.hybrid_retriever import HybridRetriever
 from app.rag.tenant_rag import TenantRAG
-from app.governance.sanitizer import ContentSanitizer
+from app.router.llm_router import LLMRouter
 
-retriever = HybridRetriever(qdrant_url=os.getenv("QDRANT_URL", "http://qdrant:6333"))
-app.state.tenant_rag = TenantRAG(retriever=retriever, sanitizer=ContentSanitizer())
+try:
+    from langfuse.callback import CallbackHandler as _LangfuseCallbackHandler
+except ImportError:
+    _LangfuseCallbackHandler = None
 
 
 def _project_root() -> Path:
@@ -68,6 +72,28 @@ async def _update_task_status(
         status,
         risk_level,
     )
+
+
+def _build_langfuse_callback(task_id: str, tenant_id: str) -> Any | None:
+    """
+    Construct a per-task Langfuse CallbackHandler if the package is installed
+    and credentials are configured. Returns None otherwise — callers must
+    tolerate a missing handler.
+    """
+    if _LangfuseCallbackHandler is None:
+        return None
+    if not (os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")):
+        return None
+    try:
+        return _LangfuseCallbackHandler(
+            trace_id=task_id,
+            session_id=tenant_id,
+            user_id=tenant_id,
+            metadata={"service": "guardian-orchestrator"},
+        )
+    except Exception:
+        # Never let observability block the request path.
+        return None
 
 
 def _status_from_result(result: dict[str, Any], paused: bool) -> str:
@@ -115,6 +141,15 @@ async def lifespan(app: FastAPI):
         checkpointer=checkpointer,
     )
 
+    retriever = HybridRetriever(qdrant_url=os.getenv("QDRANT_URL", "http://qdrant:6333"))
+    tenant_rag = TenantRAG(retriever=retriever, sanitizer=ContentSanitizer())
+    init_dependencies(
+        router=LLMRouter(),
+        tenant_rag=tenant_rag,
+        governance=get_engine(),
+    )
+
+    app.state.tenant_rag = tenant_rag
     app.state.pool = pool
     app.state.graph = graph
     app.state.checkpointer = checkpointer
@@ -167,7 +202,11 @@ async def health(request: Request) -> dict[str, Any]:
 async def create_task(payload: OrchestrationRequest, request: Request) -> dict[str, Any]:
     graph = request.app.state.graph
     task_id = payload.task_id
-    config = {"configurable": {"thread_id": task_id}}
+    config: dict[str, Any] = {"configurable": {"thread_id": task_id}}
+
+    handler = _build_langfuse_callback(task_id, payload.tenant_id)
+    if handler is not None:
+        config["callbacks"] = [handler]
 
     async with request.app.state.pool.acquire() as conn:
         await conn.execute(
@@ -254,7 +293,12 @@ async def resume_task(task_id: str, body: ResumeRequest, request: Request) -> di
         raise HTTPException(status_code=400, detail="Approval token does not match requested task.")
 
     graph = request.app.state.graph
-    config = {"configurable": {"thread_id": task_id}}
+    config: dict[str, Any] = {"configurable": {"thread_id": task_id}}
+
+    handler = _build_langfuse_callback(task_id, pending.get("tenant_id", ""))
+    if handler is not None:
+        config["callbacks"] = [handler]
+
     result = await graph.ainvoke(Command(resume={"decision": body.decision}), config=config)
     graph_state = await graph.aget_state(config)
     values = ensure_reducer_lists(result)

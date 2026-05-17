@@ -1,24 +1,32 @@
-"""
-Validation Agent stub — passthrough. Session 11 adds output quality checks.
-Reads: action_results
-Writes: final_response
-"""
+import logging
+
 from app.graph.state import GuardianState
 
+logger = logging.getLogger(__name__)
 
-def validation_agent(state: GuardianState) -> dict:
+
+async def validation_agent(state: GuardianState) -> dict:
     results = state.get("action_results", [])
     blocked = state.get("blocked_actions", [])
-    decisions = state.get("policy_decisions", [])
+    policy_decisions = state.get("policy_decisions", [])
 
-    summary_parts = []
-    if results:
-        summary_parts.append(f"Executed {len(results)} action(s).")
-    if blocked:
-        summary_parts.append(f"Blocked {len(blocked)} action(s) by policy.")
-    if decisions:
-        summary_parts.append(f"Policy decisions recorded: {len(decisions)}.")
+    if state.get("error"):
+        final = f"Task failed: {state['error']}"
+    elif blocked:
+        final = f"Action blocked by policy. Reason: {blocked[-1].get('reason', 'Policy violation')}"
+    elif results:
+        final = f"Task completed. Result: {results[-1]}"
+    else:
+        final = "Task completed with no output."
 
-    return {
-        "final_response": " ".join(summary_parts) or "[STUB] No actions taken."
-    }
+    # Summary metrics
+    approved = sum(1 for d in policy_decisions if d.get("decision") == "APPROVED")
+    blocked_count = len(blocked)
+
+    logger.info(
+        f"[validate] task={state['task_id']} "
+        f"approved={approved} blocked={blocked_count} "
+        f"results={len(results)}"
+    )
+
+    return {"final_response": final}

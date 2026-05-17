@@ -1,21 +1,26 @@
-"""
-Research Agent stub — returns empty context. Session 10 replaces with real RAG.
-Reads: task_description, tenant_id
-Writes: research_context
-"""
+import logging
+
 from app.graph.state import GuardianState
+from app.dependencies import get_tenant_rag
+
+logger = logging.getLogger(__name__)
 
 
 async def research_agent(state: GuardianState) -> dict:
-    from app.main import app
-    rag = app.state.tenant_rag
-    results = await rag.retrieve(
-        query=state["task_description"],
-        tenant_id=state["tenant_id"],
-        top_k=5,
-    )
-    context = [
-        {"content": r.content, "metadata": r.metadata, "score": r.score}
-        for r in results
-    ]
+    tenant_rag = get_tenant_rag()
+
+    try:
+        context_docs = await tenant_rag.retrieve(
+            query=state["task_description"],
+            tenant_id=state["tenant_id"],
+            top_k=5
+        )
+        # Extract content strings from doc dicts
+        context = [doc["content"] for doc in context_docs]
+    except Exception as e:
+        logger.warning(f"[research] RAG failed for task={state['task_id']}: {e}")
+        context = []  # empty context, not a fatal error — agent proceeds without it
+
+    logger.info(f"[research] task={state['task_id']} retrieved={len(context)} docs")
+
     return {"research_context": context}

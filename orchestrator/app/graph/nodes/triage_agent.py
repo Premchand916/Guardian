@@ -1,40 +1,61 @@
-"""
-Triage Agent — keyword-based risk classification. No LLM.
-Reads: task_description
-Writes: triage_result, risk_level
-"""
+import logging
+from typing import Literal
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import BaseModel
+
 from app.graph.state import GuardianState
+from app.dependencies import get_router
+from app.router.llm_router import TaskComplexity
+
+logger = logging.getLogger(__name__)
+
+TRIAGE_SYSTEM_PROMPT = """You are a risk assessment agent for an enterprise AI governance platform.
+
+Analyze the task and classify it. Return a JSON object with:
+- risk_level: one of LOW, MED, HIGH, CRITICAL
+- task_type: brief label (e.g. "file_operation", "email", "data_query", "deletion")  
+- reasoning: one sentence explaining your risk assessment
+- estimated_complexity: one of simple, moderate, complex, critical
+
+Risk guidelines:
+- LOW: read-only operations, queries, summaries
+- MED: write operations, internal communication
+- HIGH: bulk operations, external communication, anything touching PII
+- CRITICAL: deletion, credential access, anything irreversible"""
 
 
-CRITICAL_KEYWORDS = {"delete all", "drop table", "rm -rf", "wipe", "purge all"}
-HIGH_KEYWORDS = {"delete", "remove", "terminate", "cancel all", "override"}
-MED_KEYWORDS = {"update", "modify", "change", "edit", "patch", "rename"}
+class TriageResult(BaseModel):
+    risk_level: Literal["LOW", "MED", "HIGH", "CRITICAL"]
+    task_type: str
+    reasoning: str
+    estimated_complexity: Literal["simple", "moderate", "complex", "critical"]
 
 
-def triage_agent(state: GuardianState) -> dict:
-    description = state["task_description"].lower()
+async def triage_agent(state: GuardianState) -> dict:
+    router = get_router()
+    # Triage always uses SIMPLE — it IS the classifier, recursive cost if not
+    client = await router.route(state["task_description"], TaskComplexity.SIMPLE)
 
-    if any(kw in description for kw in CRITICAL_KEYWORDS):
-        risk_level = "CRITICAL"
-        category = "destructive_critical"
-    elif any(kw in description for kw in HIGH_KEYWORDS):
-        risk_level = "HIGH"
-        category = "destructive_high"
-    elif any(kw in description for kw in MED_KEYWORDS):
-        risk_level = "MED"
-        category = "mutating"
-    else:
-        risk_level = "LOW"
-        category = "read_only"
+    try:
+        structured = client.with_structured_output(TriageResult)
+        result: TriageResult = await structured.ainvoke([
+            SystemMessage(content=TRIAGE_SYSTEM_PROMPT),
+            HumanMessage(content=f"Task: {state['task_description']}")
+        ])
+    except Exception as e:
+        logger.warning(f"Structured output failed for triage, using fallback: {e}")
+        # Fail-safe: default to HIGH so governance errs cautious
+        result = TriageResult(
+            risk_level="HIGH",
+            task_type="unknown",
+            reasoning="Triage LLM failed — defaulting to HIGH for safety",
+            estimated_complexity="complex"
+        )
+
+    logger.info(f"[triage] task={state['task_id']} risk={result.risk_level} type={result.task_type}")
 
     return {
-        "triage_result": {
-            "category": category,
-            "risk_level": risk_level,
-            "keywords_matched": [
-                kw for kw in (CRITICAL_KEYWORDS | HIGH_KEYWORDS | MED_KEYWORDS)
-                if kw in description
-            ],
-        },
-        "risk_level": risk_level,
+        "triage_result": result.model_dump(),
+        "risk_level": result.risk_level,
     }
